@@ -76,15 +76,29 @@ def _validate_query(query: dict, dataframes: dict[str, pd.DataFrame]) -> list[st
         check_df(query["dataframe"], "dataframe")
 
     # filters
+    _join_dfs: set[str] = set()
+    if "join" in query:
+        j = query["join"]
+        _join_dfs = {j.get("left", ""), j.get("right", "")}
+
     for i, f in enumerate(query.get("filter", [])):
         ctx = f"filter[{i}]"
-        check_df(f.get("dataframe", ""), ctx)
-        check_col(f.get("dataframe", ""), f.get("column", ""), ctx)
+        fdf = f.get("dataframe", "")
+        check_df(fdf, ctx)
+        check_col(fdf, f.get("column", ""), ctx)
         if f.get("operator") not in ALLOWED_OPERATORS:
             errors.append(
                 f"[{ctx}] Invalid operator '{f.get('operator')}'. "
                 f"Allowed: {sorted(ALLOWED_OPERATORS)}"
             )
+        # In non-join queries the filter dataframe must match the target dataframe
+        if "join" not in query and "dataframe" in query:
+            target_df = query["dataframe"]
+            if fdf and fdf != target_df:
+                errors.append(
+                    f"[{ctx}] filter references dataframe '{fdf}' but query targets '{target_df}'. "
+                    "Use a join query to filter across multiple dataframes."
+                )
 
     # select
     for s in query.get("select", []):
@@ -188,8 +202,16 @@ def execute_query(query: dict, dataframes: dict[str, pd.DataFrame] | None = None
             result = result.loc[mask]
 
     # ── Step 3: Select ────────────────────────────────────────────────────────
+    # Track columns before select so aggregate can still reference them if needed
+    pre_select_result = result
     if "select" in query:
         cols_to_keep = [c for c in query["select"] if c in result.columns]
+        missing = [c for c in query["select"] if c not in result.columns]
+        if missing:
+            raise ValueError(
+                f"select references columns not available in the result: {missing}. "
+                f"Available: {list(result.columns)}"
+            )
         if cols_to_keep:
             result = result[cols_to_keep]
 
@@ -198,9 +220,16 @@ def execute_query(query: dict, dataframes: dict[str, pd.DataFrame] | None = None
         agg = query["aggregate"]
         col = agg["column"]
         func = agg["function"]
-        if col in result.columns:
-            val = getattr(result[col], func)()
+        # If select narrowed away the aggregate column, fall back to pre-select frame
+        agg_source = result if col in result.columns else pre_select_result
+        if col in agg_source.columns:
+            val = getattr(agg_source[col], func)()
             result = pd.DataFrame([{col: val, "aggregate_function": func}])
+        else:
+            raise ValueError(
+                f"aggregate column '{col}' not found in result. "
+                f"Available columns: {list(agg_source.columns)}"
+            )
 
     # ── Step 5: Sort ──────────────────────────────────────────────────────────
     if "sort" in query:

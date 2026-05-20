@@ -83,6 +83,24 @@ Rules:
 6. Column references in "select", "aggregate.column", and "sort.column" must be prefixed
    with the dataframe name, e.g. df_drivers.earliest_start_time
 7. Dataframe names must exactly match one of: df_drivers, df_vehicles, df_vehicle_driver_restrictions
+
+CRITICAL RULES — READ CAREFULLY:
+- Comparison operators (>, <, >=, <=, ==, !=, contains, isnull, notnull) ALWAYS go inside the
+  "filter" array as a filter object. They MUST NEVER appear inside "aggregate".
+- "aggregate" is ONLY for computing a single summary value over a column using one of:
+  sum, mean, count, min, max
+- If the user says "greater than", "more than", "above", "over", "at least", "less than",
+  "below", "under", "at most", "equal to", "not equal to" — these are ALWAYS filters.
+
+Examples of correct usage:
+  Q: "Show vehicles with capacity greater than 3000"
+  A: {"dataframe": "df_vehicles", "filter": [{"dataframe": "df_vehicles", "column": "capacity_kg", "operator": ">", "value": 3000}]}
+
+  Q: "How many drivers are there?"
+  A: {"dataframe": "df_drivers", "aggregate": {"column": "df_drivers.id", "function": "count"}}
+
+  Q: "Show available drivers sorted by max_hours descending"
+  A: {"dataframe": "df_drivers", "filter": [{"dataframe": "df_drivers", "column": "available", "operator": "==", "value": true}], "sort": {"column": "df_drivers.max_hours", "order": "desc"}}
 """
 
 _QUERY_TEMPLATE = """\
@@ -153,14 +171,73 @@ def generate_query(question: str, schema_text: str, model_path: str = DEFAULT_MO
     return _extract_json(raw_text)
 
 
+# ── Comparison phrase → operator mapping ─────────────────────────────────────
+# Each entry is (list_of_phrases, operator).  Phrases are checked as substrings
+# of the lowercased question *except* those marked with a leading '^' which are
+# checked as whole words to avoid false-positive matches (e.g. 'over' in 'discover').
+_COMPARISON_PHRASES: list[tuple[list[str], str]] = [
+    (["greater than or equal", "at least", ">="], ">="),
+    (["less than or equal", "at most", "<="], "<="),
+    (["greater than", "more than", "^above", "^over", "higher than", ">"], ">"),
+    (["less than", "fewer than", "^below", "^under", "lower than", "<"], "<"),
+    (["not equal", "!=", "different from"], "!="),
+    (["equal to", "^equals", "=="], "=="),
+]
+
+# Map column keywords → (df_name, column_name)
+_COL_HINTS: list[tuple[list[str], str, str]] = [
+    (["capacity_kg", "capacity kg", "weight capacity", "capacity"],       "df_vehicles", "capacity_kg"),
+    (["capacity_vol", "volume", "vol"],                                    "df_vehicles", "capacity_vol_m3"),
+    (["cost_per_km", "cost per km", "cost per kilometer", "cost"],         "df_vehicles", "cost_per_km"),
+    (["max_speed", "speed", "max speed"],                                  "df_vehicles", "max_speed_kmh"),
+    (["max_hours", "max hours", "hours"],                                   "df_drivers",  "max_hours"),
+    (["available"],                                                         "df_drivers",  "available"),
+]
+
+
+def _try_parse_number(tokens: list[str]) -> float | int | None:
+    """Try to extract a numeric value from a list of word tokens."""
+    for tok in tokens:
+        tok = tok.strip(".,;:")
+        try:
+            v = float(tok)
+            return int(v) if v == int(v) else v
+        except ValueError:
+            continue
+    return None
+
+
+def _phrase_matches(phrase: str, q: str, words: list[str]) -> bool:
+    """
+    Check whether *phrase* occurs in *q*.
+    Phrases prefixed with '^' are matched as whole words only (using the
+    split word list) to avoid substring false-positives like 'over' in 'discover'.
+    """
+    if phrase.startswith("^"):
+        return phrase[1:] in words
+    return phrase in q
+
+
+def _has_comparison(q: str, words: list[str]) -> str | None:
+    """Return the detected operator, or None."""
+    for phrases, op in _COMPARISON_PHRASES:
+        if any(_phrase_matches(p, q, words) for p in phrases):
+            return op
+    return None
+
+
 # ── Fallback: rule-based stub (used when model is not available) ──────────────
 def generate_query_stub(question: str, schema_text: str) -> dict:
     """
-    Very simple keyword-based fallback that produces a valid JSON query
-    without a real LLM.  Used in demo / CI mode when the GGUF file is absent.
+    Rule-based fallback that produces a valid JSON query without a real LLM.
+    Handles comparison phrases (greater than, above, less than, below, etc.)
+    and maps them to filter operators — never to aggregate.
+    Used in demo / CI mode when the GGUF file is absent.
     """
     q = question.lower()
+    words = q.split()
 
+    # ── 1. Determine target dataframe ─────────────────────────────────────────
     if any(k in q for k in ("restrict", "restriction")):
         base: dict = {"dataframe": "df_vehicle_driver_restrictions"}
     elif any(k in q for k in ("vehicle", "truck", "van")):
@@ -168,16 +245,90 @@ def generate_query_stub(question: str, schema_text: str) -> dict:
     else:
         base = {"dataframe": "df_drivers"}
 
-    if "available" in q:
-        base["filter"] = [
+    df_name: str = base["dataframe"]
+
+    # ── 2. Detect comparison filters (NEVER goes in aggregate) ────────────────
+    detected_operator: str | None = _has_comparison(q, words)
+
+    if detected_operator is not None:
+        # Find which column is being compared
+        detected_col: str | None = None
+        detected_df: str = df_name
+        for col_phrases, col_df, col_name in _COL_HINTS:
+            if any(p in q for p in col_phrases):
+                detected_col = col_name
+                detected_df = col_df
+                base["dataframe"] = col_df  # override target df
+                break
+
+        # Extract numeric value from the question
+        numeric_value = _try_parse_number(words)
+
+        if detected_col and numeric_value is not None:
+            base.setdefault("filter", []).append({
+                "dataframe": detected_df,
+                "column": detected_col,
+                "operator": detected_operator,
+                "value": numeric_value,
+            })
+        elif detected_col and detected_operator in ("isnull", "notnull"):
+            base.setdefault("filter", []).append({
+                "dataframe": detected_df,
+                "column": detected_col,
+                "operator": detected_operator,
+            })
+
+    # ── 3. Boolean filters ────────────────────────────────────────────────────
+    if "available" in q and detected_operator is None:
+        base.setdefault("filter", []).append(
             {"dataframe": "df_drivers", "column": "available", "operator": "==", "value": True}
-        ]
+        )
 
-    if any(k in q for k in ("count", "how many")):
-        col = base["dataframe"] + "." + "id"
+    # ── 4. Aggregate — only for explicit count/sum/average/min/max requests ───
+    #    Comparison phrases do NOT trigger aggregate.
+    if any(k in q for k in ("count", "how many", "total number")) and detected_operator is None:
+        col = df_name + ".id"
         base["aggregate"] = {"column": col, "function": "count"}
+    elif ("average" in q or "mean" in q) and detected_operator is None:
+        for col_phrases, col_df, col_name in _COL_HINTS:
+            if any(p in q for p in col_phrases):
+                base["aggregate"] = {"column": f"{col_df}.{col_name}", "function": "mean"}
+                break
+    elif "total" in q or "sum" in q:
+        for col_phrases, col_df, col_name in _COL_HINTS:
+            if any(p in q for p in col_phrases):
+                base["aggregate"] = {"column": f"{col_df}.{col_name}", "function": "sum"}
+                break
+    elif "maximum" in q or "highest" in q or ("max" in q and detected_operator is None):
+        for col_phrases, col_df, col_name in _COL_HINTS:
+            if any(p in q for p in col_phrases):
+                base["aggregate"] = {"column": f"{col_df}.{col_name}", "function": "max"}
+                break
+    elif "minimum" in q or "lowest" in q or ("min" in q and detected_operator is None):
+        for col_phrases, col_df, col_name in _COL_HINTS:
+            if any(p in q for p in col_phrases):
+                base["aggregate"] = {"column": f"{col_df}.{col_name}", "function": "min"}
+                break
 
-    if "limit" in q or "top" in q or "first" in q:
-        base["limit"] = 5
+    # ── 5. Sort ───────────────────────────────────────────────────────────────
+    if "sort" in q or "order" in q or "rank" in q:
+        order = "asc" if any(k in q for k in ("asc", "ascending", "lowest first", "cheapest")) else "desc"
+        for col_phrases, col_df, col_name in _COL_HINTS:
+            if any(p in q for p in col_phrases):
+                base["sort"] = {"column": f"{col_df}.{col_name}", "order": order}
+                break
+
+    # ── 6. Limit ──────────────────────────────────────────────────────────────────
+    # 'top N' / 'first N' require a following number to trigger limit.
+    # Bare 'top speed', 'top cost' etc. should NOT set a limit.
+    # 'limit' as a bare word always triggers.
+    _limit_n = _try_parse_number(words)
+    _top_n_match = (
+        "limit" in words
+        or (_limit_n is not None and "top" in words)
+        or (_limit_n is not None and "first" in words)
+    )
+    if _top_n_match:
+        base["limit"] = int(_limit_n) if _limit_n is not None else 5
 
     return base
